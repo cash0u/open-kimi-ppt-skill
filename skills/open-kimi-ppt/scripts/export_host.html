@@ -47,6 +47,14 @@
         document.documentElement.dataset.deckStatus = value;
       };
 
+      const recordMessage = (type, message) => {
+        const text = String(message || "");
+        document.documentElement.dataset.deckMessageType = String(type || "");
+        document.documentElement.dataset.deckMessage = text;
+        document.documentElement.dataset.deckMessageAt = String(Date.now());
+        setStatus(`message-${type}: ${text}`);
+      };
+
       const normalizePath = (value) => {
         if (typeof value !== "string") return "";
         if (/^(?:data:image\/|https?:\/\/|blob:)/i.test(value)) return value;
@@ -119,8 +127,13 @@
                   },
                   showFeedback() {},
                   sendPrompt() {},
-                  showMessage() {},
-                  hideMessage() {},
+                  showMessage(type, message) {
+                    recordMessage(type, message);
+                  },
+                  hideMessage() {
+                    // Keep the last message in data attributes so the exporter can
+                    // diagnose a fast failure after Kimi dismisses its toast.
+                  },
                   onSave(savePayload) {
                     return {
                       fileContent: savePayload?.fileContent,
@@ -141,12 +154,19 @@
 
               const remote = await connection.promise;
               window.exportRemote = remote;
-              await remote.setSlideConfig({
+              const slideConfig = {
                 editable: true,
                 locale: "zh-CN",
                 theme: "light",
                 slideId: payload.id,
-              });
+              };
+              if (payload.auth?.accessToken) {
+                slideConfig.accessToken = payload.auth.accessToken;
+              }
+              if (payload.auth?.refreshToken) {
+                slideConfig.refreshToken = payload.auth.refreshToken;
+              }
+              await remote.setSlideConfig(slideConfig);
               await remote.setPPTD(payload.id, {
                 pptdContent: payload.manifestContent,
                 pages: payload.pages,

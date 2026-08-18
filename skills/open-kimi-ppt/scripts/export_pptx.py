@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
@@ -48,6 +49,9 @@ FADE_TRANSITION_XML = (
 MIN_AGENT_BROWSER_VERSION = (0, 33, 2)
 MIN_NODE_MAJOR = 18
 NODE_INSTALL_HINT = "Install Node.js 18+ from https://nodejs.org, then retry."
+ACCESS_TOKEN_ENV = "KIMI_ACCESS_TOKEN"
+REFRESH_TOKEN_ENV = "KIMI_REFRESH_TOKEN"
+SIGNATURE_FAILURE_TEXT = "导出 PPTX 失败，请刷新重试"
 
 
 class ExportError(RuntimeError):
@@ -255,7 +259,11 @@ def build_image_map(root: Path) -> Dict[str, str]:
     return image_map
 
 
-def build_payload(manifest: Path) -> Dict[str, Any]:
+def build_payload(
+    manifest: Path,
+    access_token: Optional[str] = None,
+    refresh_token: Optional[str] = None,
+) -> Dict[str, Any]:
     manifest_text, manifest_data = read_yaml_mapping(manifest)
     if manifest_data.get("version") != "v2":
         raise ExportError("local PPTX export currently requires PPTD version: v2")
@@ -275,7 +283,7 @@ def build_payload(manifest: Path) -> Dict[str, Any]:
         pages.append({"path": str(entry), "content": page_text})
 
     title = str(manifest_data.get("title") or manifest.stem)
-    return {
+    payload = {
         "id": f"local-export-{uuid.uuid4().hex}",
         "title": title,
         "manifestPath": manifest.name,
@@ -283,6 +291,34 @@ def build_payload(manifest: Path) -> Dict[str, Any]:
         "pages": pages,
         "imageMap": build_image_map(root),
     }
+    if access_token:
+        payload["auth"] = {
+            "accessToken": access_token,
+            "refreshToken": refresh_token or "",
+        }
+    return payload
+
+
+def resolve_kimi_auth(auth_file: Optional[Path] = None) -> Tuple[Optional[str], Optional[str]]:
+    access_token = os.environ.get(ACCESS_TOKEN_ENV) or None
+    refresh_token = os.environ.get(REFRESH_TOKEN_ENV) or None
+    if auth_file is not None:
+        path = auth_file.expanduser().resolve()
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ExportError(f"could not read Kimi auth JSON: {path}: {exc}") from exc
+        if not isinstance(value, dict):
+            raise ExportError(f"Kimi auth JSON must contain an object: {path}")
+        access_token = value.get("accessToken") or value.get("access_token") or access_token
+        refresh_token = value.get("refreshToken") or value.get("refresh_token") or refresh_token
+    if access_token is not None and not isinstance(access_token, str):
+        raise ExportError("Kimi access token must be a string")
+    if refresh_token is not None and not isinstance(refresh_token, str):
+        raise ExportError("Kimi refresh token must be a string")
+    access_token = access_token.strip() if access_token else None
+    refresh_token = refresh_token.strip() if refresh_token else None
+    return access_token, refresh_token
 
 
 def json_result(output: str) -> Dict[str, Any]:
@@ -306,8 +342,8 @@ class BrowserSession:
         self.cwd = cwd
         self.download_dir = download_dir
         self.env = os.environ.copy()
-        self.env.setdefault("AGENT_BROWSER_DEFAULT_TIMEOUT", "60000")
-        self.env.setdefault("AGENT_BROWSER_IDLE_TIMEOUT_MS", "180000")
+        self.env.setdefault("AGENT_BROWSER_DEFAULT_TIMEOUT", "600000")
+        self.env.setdefault("AGENT_BROWSER_IDLE_TIMEOUT_MS", "660000")
 
     def run(
         self,
@@ -333,6 +369,17 @@ class BrowserSession:
             )
         return process
 
+    def start(self, args: Sequence[str]) -> subprocess.Popen[str]:
+        command = [self.executable, "--session", self.session, *args]
+        return subprocess.Popen(
+            command,
+            cwd=self.cwd,
+            env=self.env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+
     def open(self, url: str) -> None:
         self.run(
             ["--download-path", str(self.download_dir), "open", url], timeout=90
@@ -341,6 +388,14 @@ class BrowserSession:
     def snapshot(self) -> Dict[str, Any]:
         process = self.run(["snapshot", "-i", "-C", "--json"])
         return json_result(process.stdout)
+
+    def evaluate(self, expression: str) -> Any:
+        process = self.run(["eval", expression, "--json"], timeout=30)
+        result = json_result(process.stdout)
+        data = result.get("data")
+        if not isinstance(data, dict) or "result" not in data:
+            raise ExportError(f"invalid agent-browser eval result: {result}")
+        return data["result"]
 
     def close(self) -> None:
         self.run(["close"], timeout=20, check=False)
@@ -402,6 +457,215 @@ def is_pptx(path: Path) -> bool:
             return PPTX_CONTENT_TYPE.encode("utf-8") in content_types
     except (OSError, KeyError, zipfile.BadZipFile):
         return False
+
+
+def pptx_slide_count(path: Path) -> int:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return sum(
+                bool(re.fullmatch(r"ppt/slides/slide\d+\.xml", name))
+                for name in archive.namelist()
+            )
+    except (OSError, zipfile.BadZipFile):
+        return 0
+
+
+def normalize_download_stem(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return "".join(character for character in normalized if character.isalnum())
+
+
+def download_snapshot(search_roots: Iterable[Path]) -> Dict[Path, Tuple[int, int]]:
+    result: Dict[Path, Tuple[int, int]] = {}
+    for root in search_roots:
+        if not root.exists():
+            continue
+        for path in root.glob("*.pptx"):
+            if not path.is_file():
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            result[path.resolve()] = (stat.st_size, stat.st_mtime_ns)
+    return result
+
+
+def find_new_pptx(
+    trusted_roots: Iterable[Path],
+    fallback_roots: Iterable[Path],
+    baseline: Dict[Path, Tuple[int, int]],
+    expected_title: str,
+    expected_slides: int,
+) -> Optional[Path]:
+    expected_stem = normalize_download_stem(expected_title)
+    roots = [(root, False) for root in trusted_roots]
+    roots.extend((root, True) for root in fallback_roots)
+    candidates: List[Tuple[int, Path]] = []
+    seen: set[Path] = set()
+    for root, require_title in roots:
+        if not root.exists():
+            continue
+        for path in root.glob("*.pptx"):
+            if not path.is_file() or path.suffix.lower() != ".pptx":
+                continue
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            try:
+                stat = resolved.stat()
+            except OSError:
+                continue
+            signature = (stat.st_size, stat.st_mtime_ns)
+            if baseline.get(resolved) == signature:
+                continue
+            if require_title:
+                candidate_stem = normalize_download_stem(resolved.stem)
+                if not expected_stem or not (
+                    expected_stem in candidate_stem or candidate_stem in expected_stem
+                ):
+                    continue
+            if not is_pptx(resolved):
+                continue
+            if expected_slides and pptx_slide_count(resolved) != expected_slides:
+                continue
+            candidates.append((stat.st_mtime_ns, resolved))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def system_download_roots() -> List[Path]:
+    return [
+        path
+        for path in (Path.home() / "Downloads", Path.home() / "下载")
+        if path.is_dir()
+    ]
+
+
+def read_export_state(browser: BrowserSession) -> Dict[str, str]:
+    expression = (
+        "JSON.stringify({"
+        "status:document.documentElement.dataset.deckStatus||'',"
+        "type:document.documentElement.dataset.deckMessageType||'',"
+        "message:document.documentElement.dataset.deckMessage||''"
+        "})"
+    )
+    try:
+        raw = browser.evaluate(expression)
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except (ExportError, json.JSONDecodeError):
+        return {"status": "", "type": "", "message": ""}
+    return value if isinstance(value, dict) else {"status": "", "type": "", "message": ""}
+
+
+def export_status_error(state: Dict[str, str], authenticated: bool) -> Optional[str]:
+    if state.get("type") != "error" and not state.get("status", "").startswith("message-error"):
+        return None
+    message = state.get("message") or state.get("status") or "unknown Kimi export error"
+    if SIGNATURE_FAILURE_TEXT in message:
+        auth_hint = (
+            "The supplied Kimi login token may be expired, or the signature service is unavailable."
+            if authenticated
+            else (
+                "This Kimi editor build requires a signed-in session. Set KIMI_ACCESS_TOKEN "
+                "(optionally KIMI_REFRESH_TOKEN) or pass --kimi-auth-file."
+            )
+        )
+        return f"Kimi PPTX signature validation failed. {auth_hint}"
+    return f"Kimi browser export failed: {message}"
+
+
+def stop_process(process: subprocess.Popen[str]) -> str:
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+    try:
+        output, _ = process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        output, _ = process.communicate()
+    return output or ""
+
+
+def capture_export_download(
+    browser: BrowserSession,
+    download_ref: str,
+    temp_dir: Path,
+    download_dir: Path,
+    expected_title: str,
+    expected_slides: int,
+    authenticated: bool,
+    timeout: float = 420.0,
+) -> Path:
+    fallback_roots = system_download_roots()
+    trusted_roots = [download_dir, temp_dir]
+    all_roots = [*trusted_roots, *fallback_roots]
+    baseline = download_snapshot(all_roots)
+    try:
+        browser.evaluate(
+            "delete document.documentElement.dataset.deckMessageType;"
+            "delete document.documentElement.dataset.deckMessage;"
+            "document.documentElement.dataset.deckStatus='export-started';true"
+        )
+    except ExportError:
+        # Older agent-browser builds may reject a mutating eval. Message capture
+        # still works; the baseline prevents a stale file from being accepted.
+        pass
+    browser_target = temp_dir / "browser-output.pptx"
+    process = browser.start(["download", f"@{download_ref}", str(browser_target)])
+    deadline = time.monotonic() + timeout
+    success_seen_at: Optional[float] = None
+    last_state: Dict[str, str] = {"status": "", "type": "", "message": ""}
+    try:
+        while time.monotonic() < deadline:
+            candidate = find_new_pptx(
+                trusted_roots,
+                fallback_roots,
+                baseline,
+                expected_title,
+                expected_slides,
+            )
+            if candidate is not None:
+                return candidate
+
+            last_state = read_export_state(browser)
+            error = export_status_error(last_state, authenticated)
+            if error:
+                raise ExportError(error)
+            if last_state.get("type") == "success" or last_state.get("status", "").startswith(
+                "message-success"
+            ):
+                success_seen_at = success_seen_at or time.monotonic()
+                if time.monotonic() - success_seen_at > 60:
+                    break
+
+            if process.poll() is not None and success_seen_at is None:
+                # The capture command can time out even when Kimi's anchor download
+                # later succeeds. Keep scanning briefly unless the browser reported an error.
+                success_seen_at = time.monotonic()
+            time.sleep(0.75)
+    finally:
+        process_output = stop_process(process)
+
+    observed = download_snapshot(all_roots)
+    changed = [
+        str(path)
+        for path, signature in observed.items()
+        if baseline.get(path) != signature
+    ]
+    details = "\n  ".join(changed[:20]) or "(none)"
+    state_text = last_state.get("message") or last_state.get("status") or "no editor message"
+    command_tail = process_output[-1200:].strip()
+    raise ExportError(
+        "Kimi reported export activity but no matching PPTX could be recovered. "
+        f"Last editor state: {state_text}. Changed download files:\n  {details}"
+        + (f"\nagent-browser output:\n{command_tail}" if command_tail else "")
+    )
 
 
 def find_download(
@@ -574,9 +838,11 @@ def export_pptx(
     embed_fonts: bool,
     keep_download: bool = False,
     force: bool = False,
+    auth_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
     manifest = find_manifest(source)
-    payload = build_payload(manifest)
+    access_token, refresh_token = resolve_kimi_auth(auth_file)
+    payload = build_payload(manifest, access_token, refresh_token)
     output = output.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists() and not force:
@@ -587,15 +853,18 @@ def export_pptx(
     log(
         f"defaults: transition={transition}, embed_fonts={'on' if embed_fonts else 'off'}"
     )
+    log(f"Kimi authenticated export: {'on' if access_token else 'off'}")
 
     with tempfile.TemporaryDirectory(prefix="open-kimi-ppt-export-") as temp_name:
         temp_dir = Path(temp_name)
         download_dir = temp_dir / "downloads"
         download_dir.mkdir()
         shutil.copy2(HOST_TEMPLATE, temp_dir / HOST_TEMPLATE.name)
-        (temp_dir / "payload.json").write_text(
+        payload_path = temp_dir / "payload.json"
+        payload_path.write_text(
             json.dumps(payload, ensure_ascii=False), encoding="utf-8"
         )
+        payload_path.chmod(0o600)
         server, thread, url = serve(temp_dir)
         session = f"open-kimi-ppt-export-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         browser = BrowserSession(agent_browser, session, temp_dir, download_dir)
@@ -629,14 +898,17 @@ def export_pptx(
 
             download_ref = ref_by_name(dialog, "下载", "button")
             log("generating PPTX in the browser")
-            result = browser.run(
-                ["download", f"@{download_ref}", str(temp_dir / "browser-output.pptx")],
-                timeout=180,
-                check=False,
+            downloaded = capture_export_download(
+                browser,
+                download_ref,
+                temp_dir,
+                download_dir,
+                str(payload["title"]),
+                len(payload["pages"]),
+                authenticated=bool(access_token),
             )
-            if result.returncode != 0:
-                log("download capture reported a timeout; checking browser output files")
-            downloaded = find_download((download_dir, temp_dir), timeout=90)
+            if downloaded.parent in system_download_roots():
+                log(f"recovered Kimi download from the system Downloads folder: {downloaded.name}")
             shutil.copy2(downloaded, output)
             if keep_download:
                 debug_copy = output.with_name(f"{output.stem}.browser-raw.pptx")
@@ -693,6 +965,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="also keep the unpatched browser download beside the output",
     )
     parser.add_argument(
+        "--kimi-auth-file",
+        type=Path,
+        help=(
+            "JSON containing access_token/accessToken and optional refresh_token/refreshToken. "
+            f"Alternatively set {ACCESS_TOKEN_ENV} and {REFRESH_TOKEN_ENV}. Tokens are only "
+            "written to the private temporary localhost payload and are never logged."
+        ),
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="replace an existing output file",
@@ -706,12 +987,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         manifest = find_manifest(args.input)
         output = args.output or manifest.with_suffix(".pptx")
         summary = export_pptx(
-            args.input,
-            output,
-            args.transition,
-            args.embed_fonts,
-            args.keep_browser_raw,
-            args.force,
+            source=args.input,
+            output=output,
+            transition=args.transition,
+            embed_fonts=args.embed_fonts,
+            keep_download=args.keep_browser_raw,
+            force=args.force,
+            auth_file=args.kimi_auth_file,
         )
     except (ExportError, OSError, subprocess.SubprocessError) as exc:
         print(f"open-kimi-ppt export failed: {exc}", file=sys.stderr)
